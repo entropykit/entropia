@@ -1,0 +1,10 @@
+use_c "stdlib/win32/toolhelp.h";
+
+fn main() -> int {
+    var pe: PROCESSENTRY32;
+    pe.dwSize = (u32)sizeof(PROCESSENTRY32);
+    pe.th32ProcessID = (u32)Kernel32.GetCurrentProcessId();
+    pe.szExeFile[0] = (u8)0x45;
+    pe.szExeFile[1] = (u8)0x54;
+    ret (int)pe.dwSize + (int)pe.szExeFile[0];
+}

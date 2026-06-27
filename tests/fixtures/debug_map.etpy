@@ -1,0 +1,12 @@
+fn helper(x: int) -> int {
+    var y: int = x + 1;
+    ret y;
+}
+
+fn main() -> int {
+    var a: int = helper(4);
+    asm {
+        mov rax, %a
+    }
+    ret a;
+}

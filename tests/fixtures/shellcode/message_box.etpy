@@ -1,0 +1,4 @@
+fn main() -> int {
+    User32.MessageBoxA(0, "golden body", "golden title", 0);
+    ret 0;
+}

@@ -1,0 +1,7 @@
+static counter: u64 = 7;
+
+fn main() -> int {
+    var current: u64 = counter;
+    counter = current + 3;
+    ret (int)counter;
+}

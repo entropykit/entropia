@@ -1,0 +1,4 @@
+fn main() -> int {
+    var s: char* = (char*)"stack strings golden marker";
+    ret (int)s[0];
+}

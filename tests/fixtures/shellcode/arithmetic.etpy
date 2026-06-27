@@ -1,0 +1,6 @@
+fn main() -> int {
+    var a: int = 7;
+    var b: int = 5;
+    var c: int = (a + b) * 3;
+    ret c - 4;
+}

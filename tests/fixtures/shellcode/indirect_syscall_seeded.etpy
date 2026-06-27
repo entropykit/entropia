@@ -1,0 +1,5 @@
+fn main() -> int {
+    var delay: i64 = -10000;
+    Ntdll.NtDelayExecution(0, &delay);
+    ret 0;
+}

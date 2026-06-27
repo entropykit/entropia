@@ -1,0 +1,4 @@
+fn main() -> int {
+    var p: u64 = mem.alloc(16);
+    ret (int)p;
+}

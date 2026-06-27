@@ -1,0 +1,15 @@
+use bof;
+
+[BofArgs]
+struct TestArgs {
+    pid: int,
+    name: char*,
+}
+
+[BofCommand("golden_cmd")]
+fn go(args: char*, len: int) -> void {
+    var a: TestArgs;
+    bof_parse_TestArgs(args, len, &a);
+    BeaconPrintf(0, str.format("pid={d} name={s}\n", a.pid, a.name));
+    ret;
+}

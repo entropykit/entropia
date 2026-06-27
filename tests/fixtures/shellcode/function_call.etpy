@@ -1,0 +1,7 @@
+fn add_twice(a: int, b: int) -> int {
+    ret a + b + b;
+}
+
+fn main() -> int {
+    ret add_twice(4, 6);
+}

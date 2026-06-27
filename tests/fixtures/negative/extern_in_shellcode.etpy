@@ -1,0 +1,6 @@
+extern fn BeaconPrintf(kind: int, msg: char*) -> void;
+
+fn main() -> int {
+    BeaconPrintf(0, (char*)"nope");
+    ret 0;
+}

@@ -685,3 +685,108 @@ const PRIMITIVES: &[(&str, &str)] = &[
     ("intptr_t", "i64"),
     ("FILE",     "u64"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_integer_defines_and_struct_fields() {
+        let parsed = parse_header_text(
+            r#"
+            #define CONST_A 0x2a
+            #define CONST_NEG -7
+            typedef struct tagDemo {
+                unsigned int count;
+                char* name;
+                unsigned char bytes[4];
+            } DEMO;
+            "#,
+        );
+
+        assert!(parsed.statics.iter().any(|s|
+            s.name == "CONST_A" && s.ty == "u32" && matches!(s.init, Some(Expr::Int(0x2a)))
+        ));
+        assert!(parsed.statics.iter().any(|s|
+            s.name == "CONST_NEG" && s.ty == "u32" && matches!(s.init, Some(Expr::Int(-7)))
+        ));
+
+        let demo = parsed.structs.iter().find(|s| s.name == "DEMO").unwrap();
+        assert!(!demo.is_union);
+        assert_eq!(
+            demo.fields,
+            vec![
+                ("count".to_string(), "u32".to_string()),
+                ("name".to_string(), "u64".to_string()),
+                ("bytes".to_string(), "u8[4]".to_string()),
+            ],
+        );
+    }
+
+    #[test]
+    fn parses_unions_and_nested_anonymous_records() {
+        let parsed = parse_header_text(
+            r#"
+            typedef union tagValue {
+                unsigned int u;
+                void* p;
+            } VALUE;
+
+            typedef struct tagOuter {
+                int id;
+                union {
+                    unsigned short s;
+                    unsigned int i;
+                } inner;
+            } OUTER;
+            "#,
+        );
+
+        let value = parsed.structs.iter().find(|s| s.name == "VALUE").unwrap();
+        assert!(value.is_union);
+        assert_eq!(
+            value.fields,
+            vec![
+                ("u".to_string(), "u32".to_string()),
+                ("p".to_string(), "u64".to_string()),
+            ],
+        );
+
+        let outer = parsed.structs.iter().find(|s| s.name == "OUTER").unwrap();
+        assert_eq!(outer.fields[0], ("id".to_string(), "i32".to_string()));
+        assert_eq!(outer.fields[1].0, "inner");
+        let inner_ty = &outer.fields[1].1;
+        let inner = parsed.structs.iter().find(|s| &s.name == inner_ty).unwrap();
+        assert!(inner.is_union);
+        assert_eq!(
+            inner.fields,
+            vec![
+                ("s".to_string(), "u16".to_string()),
+                ("i".to_string(), "u32".to_string()),
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_non_integer_define_values() {
+        let err = parse_header_text_err("#define NAME other_symbol\n");
+        assert!(err.contains("must be followed by an integer literal"));
+    }
+
+    fn parse_header_text(src: &str) -> CImport {
+        let file = write_header(src);
+        parse_header(file.path().to_str().unwrap()).unwrap()
+    }
+
+    fn parse_header_text_err(src: &str) -> String {
+        let file = write_header(src);
+        parse_header(file.path().to_str().unwrap()).unwrap_err()
+    }
+
+    fn write_header(src: &str) -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(src.as_bytes()).unwrap();
+        file
+    }
+}

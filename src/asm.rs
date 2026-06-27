@@ -366,3 +366,102 @@ fn validate_ident(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_labels_db_and_operand_counts() {
+        assert!(matches!(
+            parse_asm_line("loop_top:").unwrap(),
+            AsmBody::Label(name) if name == "loop_top"
+        ));
+        assert!(matches!(
+            parse_asm_line("db 0x41, 66, 255").unwrap(),
+            AsmBody::Db(bytes) if bytes == vec![0x41, 66, 0xff]
+        ));
+        assert!(matches!(
+            parse_asm_line("ret").unwrap(),
+            AsmBody::Op0 { mnem } if mnem == "ret"
+        ));
+        assert!(matches!(
+            parse_asm_line("call %target").unwrap(),
+            AsmBody::Op1 { mnem, op: AsmOperand::Sym(name) } if mnem == "call" && name == "target"
+        ));
+    }
+
+    #[test]
+    fn parses_register_immediate_and_symbol_operands() {
+        assert!(matches!(
+            parse_asm_line("mov rax, 0x1234").unwrap(),
+            AsmBody::Op2 {
+                mnem,
+                dst: AsmOperand::Reg(Reg64::Rax),
+                src: AsmOperand::Imm(0x1234),
+            } if mnem == "mov"
+        ));
+        assert!(matches!(
+            parse_asm_line("cmovnz r10, r11").unwrap(),
+            AsmBody::Op2 {
+                mnem,
+                dst: AsmOperand::Reg(Reg64::R10),
+                src: AsmOperand::Reg(Reg64::R11),
+            } if mnem == "cmovnz"
+        ));
+        assert!(matches!(
+            parse_asm_line("jmp done").unwrap(),
+            AsmBody::Op1 { mnem, op: AsmOperand::Sym(name) } if mnem == "jmp" && name == "done"
+        ));
+    }
+
+    #[test]
+    fn parses_memory_operands() {
+        let AsmBody::Op2 { src: AsmOperand::Mem(mem), .. } =
+            parse_asm_line("mov rax, [rbp - 0x20]").unwrap()
+        else {
+            panic!("expected memory source");
+        };
+        assert!(matches!(mem.base, Some(AsmMemBase::Reg(Reg64::Rbp))));
+        assert!(mem.index.is_none());
+        assert_eq!(mem.disp, -0x20);
+        assert_eq!(mem.seg, None);
+
+        let AsmBody::Op2 { src: AsmOperand::Mem(mem), .. } =
+            parse_asm_line("mov r9, [rdx + rcx*8 + 16]").unwrap()
+        else {
+            panic!("expected indexed memory source");
+        };
+        assert!(matches!(mem.base, Some(AsmMemBase::Reg(Reg64::Rdx))));
+        assert!(matches!(mem.index, Some((Reg64::Rcx, 8))));
+        assert_eq!(mem.disp, 16);
+    }
+
+    #[test]
+    fn parses_segmented_and_symbol_memory_operands() {
+        let AsmBody::Op2 { src: AsmOperand::Mem(mem), .. } =
+            parse_asm_line("mov rax, gs:[0x60]").unwrap()
+        else {
+            panic!("expected segmented memory source");
+        };
+        assert!(mem.base.is_none());
+        assert_eq!(mem.disp, 0x60);
+        assert_eq!(mem.seg, Some(Segment::Gs));
+
+        let AsmBody::Op2 { src: AsmOperand::Mem(mem), .. } =
+            parse_asm_line("lea rax, [%local + 8]").unwrap()
+        else {
+            panic!("expected symbolic memory source");
+        };
+        assert!(matches!(mem.base, Some(AsmMemBase::Sym(name)) if name == "local"));
+        assert_eq!(mem.disp, 8);
+    }
+
+    #[test]
+    fn rejects_malformed_operands() {
+        assert!(parse_asm_line("mov rax, [rbx +").unwrap_err().contains("unmatched"));
+        assert!(parse_asm_line("mov rax, cs:[0x60]").unwrap_err().contains("unknown operand"));
+        assert!(parse_asm_line("mov rax, [rbx + rcx*3]").unwrap_err().contains("scale"));
+        assert!(parse_asm_line("db 0x100").unwrap_err().contains("out of range"));
+        assert!(parse_asm_line("mov rax, rbx, rcx").unwrap_err().contains("got 3"));
+    }
+}

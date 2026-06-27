@@ -1,0 +1,7 @@
+fn main() -> int {
+    var s: char* = (char*)"xor encrypted golden marker";
+    if s[0] == (u8)0x78 {
+        ret 1;
+    }
+    ret 0;
+}

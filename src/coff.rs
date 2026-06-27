@@ -293,3 +293,92 @@ pub fn emit(obj: &CoffObject) -> Result<Vec<u8>, String> {
     let _ = strtab_offset;
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emits_minimal_text_object() {
+        let mut obj = CoffObject::new();
+        obj.text.bytes.push(0xC3);
+        obj.intern("go", SymKind::TextExtern, 0);
+
+        let bytes = emit(&obj).unwrap();
+
+        assert_eq!(u16_at(&bytes, 0), IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(u16_at(&bytes, 2), 1);
+        assert_eq!(u32_at(&bytes, 12), 1);
+
+        let text_header = 20;
+        assert_eq!(&bytes[text_header..text_header + 5], b".text");
+        assert_eq!(u32_at(&bytes, text_header + 16), 1);
+        let raw_off = u32_at(&bytes, text_header + 20) as usize;
+        assert_eq!(bytes[raw_off], 0xC3);
+
+        let symtab = u32_at(&bytes, 8) as usize;
+        assert_eq!(symbol_name(&bytes, symtab, 0), "go");
+        assert_eq!(u32_at(&bytes, symtab + 8), 0);
+        assert_eq!(i16_at(&bytes, symtab + 12), 1);
+        assert_eq!(u16_at(&bytes, symtab + 14), IMAGE_SYM_DTYPE_FUNCTION);
+        assert_eq!(bytes[symtab + 16], IMAGE_SYM_CLASS_EXTERNAL);
+    }
+
+    #[test]
+    fn emits_relocations_and_long_symbol_names() {
+        let mut obj = CoffObject::new();
+        obj.text.bytes.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+        let import = obj.intern("__imp_KERNEL32$VeryLongImportedFunction", SymKind::Undefined, 0);
+        obj.text.relocs.push(CoffReloc {
+            at: 1,
+            sym: import,
+            ty: IMAGE_REL_AMD64_REL32,
+        });
+
+        let bytes = emit(&obj).unwrap();
+        let text_header = 20;
+        assert_eq!(u16_at(&bytes, text_header + 32), 1);
+
+        let reloc_off = u32_at(&bytes, text_header + 24) as usize;
+        assert_eq!(u32_at(&bytes, reloc_off), 1);
+        assert_eq!(u32_at(&bytes, reloc_off + 4), import as u32);
+        assert_eq!(u16_at(&bytes, reloc_off + 8), IMAGE_REL_AMD64_REL32);
+
+        assert_eq!(
+            symbol_name(&bytes, u32_at(&bytes, 8) as usize, import),
+            "__imp_KERNEL32$VeryLongImportedFunction",
+        );
+    }
+
+    fn u16_at(bytes: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap())
+    }
+
+    fn i16_at(bytes: &[u8], off: usize) -> i16 {
+        i16::from_le_bytes(bytes[off..off + 2].try_into().unwrap())
+    }
+
+    fn u32_at(bytes: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+    }
+
+    fn symbol_name(bytes: &[u8], symtab: usize, idx: usize) -> String {
+        let n_symbols = u32_at(bytes, 12) as usize;
+        let strtab = symtab + 18 * n_symbols;
+        let base = symtab + 18 * idx;
+        let raw = &bytes[base..base + 8];
+        if raw[0..4] == [0, 0, 0, 0] {
+            let off = u32_at(raw, 4) as usize;
+            let start = strtab + off;
+            let end = bytes[start..]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|n| start + n)
+                .unwrap_or(bytes.len());
+            std::str::from_utf8(&bytes[start..end]).unwrap().to_string()
+        } else {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            std::str::from_utf8(&raw[..end]).unwrap().to_string()
+        }
+    }
+}

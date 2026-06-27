@@ -1,0 +1,9 @@
+fn main() -> int {
+    var i: int = 1;
+    var sum: int = 0;
+    while i <= 5 {
+        sum = sum + i;
+        i = i + 1;
+    }
+    ret sum;
+}

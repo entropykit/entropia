@@ -1,0 +1,9 @@
+fn main() -> int {
+    var a: int = 11;
+    var b: int = 9;
+    if a > b {
+        ret a - b;
+    } else {
+        ret b - a;
+    }
+}
