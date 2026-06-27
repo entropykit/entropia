@@ -1,0 +1,3 @@
+fn go(args: char*, len: int) -> void {
+    ret;
+}

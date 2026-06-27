@@ -1,0 +1,8 @@
+fn main() -> int {
+    var a: int = 0;
+    var b: int = 13;
+    if b != a {
+        a = b + 29;
+    }
+    ret a;
+}

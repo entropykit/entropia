@@ -1,0 +1,11 @@
+fn main() -> int {
+    var out: u64 = 0;
+    asm {
+        mov rax, 0x11
+        add rax, 0x22
+    marker:
+        db 0x90, 0x90
+        mov %out, rax
+    }
+    ret (int)out;
+}

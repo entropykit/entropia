@@ -1275,3 +1275,105 @@ pub struct CoffArtifact {
     /// table entry.
     pub code_labels: HashMap<String, usize>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_core_register_instructions() {
+        let mut enc = Encoder::new();
+        enc.mov_r64_imm64(Reg64::Rax, 0x1122_3344_5566_7788);
+        enc.mov_r64_r64(Reg64::R9, Reg64::Rax);
+        enc.add_r64_r64(Reg64::Rax, Reg64::R9);
+        enc.sub_r64_r64(Reg64::R9, Reg64::Rax);
+        enc.cmp_r64_r64(Reg64::Rax, Reg64::R9);
+        enc.test_r64_r64(Reg64::R9, Reg64::R9);
+        enc.push_r64(Reg64::R9);
+        enc.pop_r64(Reg64::R9);
+        enc.call_r64(Reg64::R9);
+        enc.jmp_r64(Reg64::R9);
+        enc.ret();
+
+        assert_eq!(
+            enc.code,
+            vec![
+                0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+                0x49, 0x89, 0xC1,
+                0x4C, 0x01, 0xC8,
+                0x49, 0x29, 0xC1,
+                0x4C, 0x39, 0xC8,
+                0x4D, 0x85, 0xC9,
+                0x41, 0x51,
+                0x41, 0x59,
+                0x41, 0xFF, 0xD1,
+                0x41, 0xFF, 0xE1,
+                0xC3,
+            ],
+        );
+    }
+
+    #[test]
+    fn encodes_immediates_and_memory_addressing() {
+        let mut enc = Encoder::new();
+        enc.sub_r64_imm32(Reg64::Rsp, 0x20);
+        enc.add_r64_imm32(Reg64::Rsp, 0x1234);
+        enc.lea_r64_r64disp(Reg64::Rax, Reg64::Rbp, -8);
+        enc.mov_r64_rbp_disp(Reg64::R10, -16);
+        enc.mov_rbp_disp_r64(-24, Reg64::R10);
+        enc.mov_rax_gs_qword(0x60);
+
+        assert_eq!(
+            enc.code,
+            vec![
+                0x48, 0x83, 0xEC, 0x20,
+                0x48, 0x81, 0xC4, 0x34, 0x12, 0x00, 0x00,
+                0x48, 0x8D, 0x85, 0xF8, 0xFF, 0xFF, 0xFF,
+                0x4C, 0x8B, 0x95, 0xF0, 0xFF, 0xFF, 0xFF,
+                0x4C, 0x89, 0x95, 0xE8, 0xFF, 0xFF, 0xFF,
+                0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00,
+            ],
+        );
+    }
+
+    #[test]
+    fn finalize_patches_code_rel32() {
+        let mut enc = Encoder::new();
+        enc.call_label("target");
+        enc.ret();
+        enc.place_code_label("target");
+        enc.ret();
+
+        let bytes = enc.finalize().unwrap();
+        assert_eq!(bytes, vec![0xE8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0xC3, 0x90]);
+    }
+
+    #[test]
+    fn finalize_patches_data_rel32() {
+        let mut enc = Encoder::new();
+        enc.lea_r64_data(Reg64::Rax, "msg");
+        enc.ret();
+        enc.add_string("msg", "A");
+
+        let bytes = enc.finalize().unwrap();
+        assert_eq!(
+            bytes,
+            vec![0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, b'A', 0x00],
+        );
+    }
+
+    #[test]
+    fn finalize_reports_unresolved_targets() {
+        let mut missing_code = Encoder::new();
+        missing_code.call_label("missing");
+        assert!(missing_code.finalize().unwrap_err().contains("unresolved code label"));
+
+        let mut missing_data = Encoder::new();
+        missing_data.lea_r64_data(Reg64::Rax, "missing");
+        assert!(missing_data.finalize().unwrap_err().contains("unresolved data label"));
+
+        let mut external = Encoder::new();
+        external.call_extern("__imp_KERNEL32$ExitProcess");
+        assert!(external.finalize().unwrap_err().contains("External symbols are only valid"));
+    }
+}

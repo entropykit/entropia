@@ -1,0 +1,10 @@
+use bof;
+
+fn go(args: char*, len: int) -> void {
+    var a: int = 0;
+    var b: int = 5;
+    if a != b {
+        BeaconPrintf(0, "poly bof\n");
+    }
+    ret;
+}

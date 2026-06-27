@@ -1,0 +1,4 @@
+fn main() -> int {
+    var s: str = "not indexable";
+    ret (int)s[0];
+}

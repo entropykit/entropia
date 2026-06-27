@@ -1,0 +1,7 @@
+use bof;
+
+fn go(args: char*, len: int) -> void {
+    var h: u64 = Kernel32.GetCurrentProcessId();
+    BeaconPrintf(0, str.format("pid={d}\n", (int)h));
+    ret;
+}

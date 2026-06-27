@@ -1,0 +1,9 @@
+struct Pair {
+    left: int,
+    right: int,
+}
+
+fn main() -> int {
+    var p: Pair;
+    ret p.missing;
+}

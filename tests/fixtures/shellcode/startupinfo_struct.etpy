@@ -1,0 +1,10 @@
+use_c "stdlib/win32/threading.h";
+
+fn main() -> int {
+    var si: STARTUPINFOA;
+    si.cb = (u32)sizeof(STARTUPINFOA);
+    si.dwX = 10;
+    si.dwY = 20;
+    si.lpTitle = (void*)"entropy";
+    ret (int)si.cb + (int)si.dwX + (int)si.dwY;
+}

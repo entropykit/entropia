@@ -1,0 +1,9 @@
+fn main() -> int {
+    var got: int = 0;
+    try {
+        raise 0x44;
+    } catch err {
+        got = err;
+    }
+    ret got;
+}

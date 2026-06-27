@@ -1,0 +1,7 @@
+fn main() -> int {
+    var pid: u64 = Kernel32.GetCurrentProcessId();
+    if pid == 0 {
+        Kernel32.ExitProcess(1);
+    }
+    ret (int)pid;
+}

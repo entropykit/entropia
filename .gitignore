@@ -14,6 +14,8 @@ example/*.cna
 *.x64.o
 *.x86.o
 *.dbg
+!tests/fixtures/**/*.bin
+!tests/fixtures/**/*.dbg
 
 /tmp_build/
 build/

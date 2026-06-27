@@ -1,0 +1,4 @@
+fn main() -> int {
+    var s: char* = (char*)"entropy golden marker";
+    ret (int)s[0];
+}

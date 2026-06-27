@@ -108,3 +108,128 @@ pub struct SectionInfo<'a> {
     pub relocs:          &'a [u8],
     pub characteristics: u32,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_minimal_text_object() {
+        let bytes = minimal_coff(false);
+        let parsed = ParsedCoff::parse(&bytes).unwrap();
+
+        assert_eq!(parsed.n_sections, 1);
+        assert_eq!(parsed.n_symbols, 1);
+
+        let text = parsed.section(0);
+        assert_eq!(text.name, ".text");
+        assert_eq!(text.raw, &[0xC3]);
+        assert!(text.relocs.is_empty());
+
+        assert_eq!(parsed.symbol_name(0), "go");
+        assert_eq!(parsed.symbol_value(0), 0);
+        assert_eq!(parsed.symbol_section(0), 1);
+    }
+
+    #[test]
+    fn parses_relocations_and_long_symbol_names() {
+        let bytes = minimal_coff(true);
+        let parsed = ParsedCoff::parse(&bytes).unwrap();
+
+        let text = parsed.section(0);
+        assert_eq!(text.relocs.len(), 10);
+        assert_eq!(u32_at(text.relocs, 0), 1);
+        assert_eq!(u32_at(text.relocs, 4), 0);
+        assert_eq!(u16_at(text.relocs, 8), IMAGE_REL_AMD64_REL32);
+
+        assert_eq!(parsed.symbol_name(0), "__imp_KERNEL32$VeryLongImportedFunction");
+        assert_eq!(parsed.symbol_section(0), 0);
+    }
+
+    #[test]
+    fn rejects_non_amd64_objects() {
+        let mut bytes = minimal_coff(false);
+        bytes[0..2].copy_from_slice(&0x014cu16.to_le_bytes());
+        assert!(ParsedCoff::parse(&bytes).err().unwrap().contains("expected AMD64"));
+    }
+
+    fn minimal_coff(long_symbol_with_reloc: bool) -> Vec<u8> {
+        let raw = if long_symbol_with_reloc {
+            vec![0xE8, 0, 0, 0, 0]
+        } else {
+            vec![0xC3]
+        };
+        let raw_off = 20 + 40;
+        let reloc_off = raw_off + raw.len();
+        let n_relocs = if long_symbol_with_reloc { 1u16 } else { 0u16 };
+        let symtab_off = reloc_off + (n_relocs as usize * 10);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(symtab_off as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut name = [0u8; 8];
+        name[..5].copy_from_slice(b".text");
+        out.extend_from_slice(&name);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(raw_off as u32).to_le_bytes());
+        let reloc_ptr = if n_relocs == 0 { 0 } else { reloc_off as u32 };
+        out.extend_from_slice(&reloc_ptr.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&n_relocs.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x6050_0020u32.to_le_bytes());
+
+        out.extend_from_slice(&raw);
+
+        if long_symbol_with_reloc {
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&IMAGE_REL_AMD64_REL32.to_le_bytes());
+        }
+
+        let mut strtab = Vec::new();
+        strtab.extend_from_slice(&4u32.to_le_bytes());
+        if long_symbol_with_reloc {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0i16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.push(2);
+            out.push(0);
+
+            strtab.extend_from_slice(b"__imp_KERNEL32$VeryLongImportedFunction");
+            strtab.push(0);
+            let len = strtab.len() as u32;
+            strtab[0..4].copy_from_slice(&len.to_le_bytes());
+        } else {
+            let mut sym_name = [0u8; 8];
+            sym_name[..2].copy_from_slice(b"go");
+            out.extend_from_slice(&sym_name);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&1i16.to_le_bytes());
+            out.extend_from_slice(&0x20u16.to_le_bytes());
+            out.push(2);
+            out.push(0);
+        }
+
+        out.extend_from_slice(&strtab);
+        out
+    }
+
+    fn u16_at(bytes: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap())
+    }
+
+    fn u32_at(bytes: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+    }
+}

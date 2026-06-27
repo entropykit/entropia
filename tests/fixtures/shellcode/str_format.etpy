@@ -1,0 +1,6 @@
+fn main() -> int {
+    var name: char* = (char*)"operator";
+    var s: str = str.format("pid={d} hex=0x{x} name={s}", 1234, 0xBEEF, name);
+    User32.MessageBoxA(0, s, "format", 0);
+    ret 0;
+}

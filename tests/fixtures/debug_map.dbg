@@ -1,0 +1,13 @@
+# entropy debug map for tests/fixtures/debug_map.etpy
+# offset    line:col  kind      source
+00000008      7:5    var       tests/fixtures/debug_map.etpy
+00000036      9:9    asm       tests/fixtures/debug_map.etpy
+00000036      9:9    asm       tests/fixtures/debug_map.etpy
+0000003d     11:5    ret       tests/fixtures/debug_map.etpy
+0000005f      2:5    var       tests/fixtures/debug_map.etpy
+00000087      3:5    ret       tests/fixtures/debug_map.etpy
+
+# variables
+# name : type : loc : line_start..line_end
+a : int : rbp-0x8 : 7..max
+y : int : rbp-0x10 : 2..max

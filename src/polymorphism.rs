@@ -950,3 +950,64 @@ pub fn emit_decryptor(enc: &mut Encoder) {
     enc.pop_r64(Reg64::Rax);
     enc.ret();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poly_transform_is_deterministic_for_same_seed() {
+        assert_eq!(transformed_code(0x1234), transformed_code(0x1234));
+    }
+
+    #[test]
+    fn poly_transform_can_vary_across_seeds() {
+        let baseline = transformed_code(1);
+        assert!(
+            (2..64).any(|seed| transformed_code(seed) != baseline),
+            "expected at least one seed to alter the poly output",
+        );
+    }
+
+    #[test]
+    fn poly_transform_preserves_code_length() {
+        let mut enc = sample_encoder();
+        let original_len = enc.code.len();
+        let mut rng = Rng::new(0x1234);
+        transform(&mut enc, &OpsecConfig { poly: true, ..OpsecConfig::default() }, &mut rng);
+        assert_eq!(enc.code.len(), original_len);
+    }
+
+    #[test]
+    fn strings_xor_encrypts_data_and_publishes_key() {
+        let mut enc = Encoder::new();
+        enc.mark_rdata_position("__rdata_start");
+        enc.add_rdata_raw_named("msg", b"plaintext");
+        let original = enc.rdata.clone();
+
+        let mut rng = Rng::new(0x1234);
+        transform(&mut enc, &OpsecConfig { strings_xor: true, ..OpsecConfig::default() }, &mut rng);
+
+        assert_ne!(&enc.rdata[..original.len()], original.as_slice());
+        assert_eq!(enc.rdata.len(), original.len() + 8);
+    }
+
+    fn transformed_code(seed: u64) -> Vec<u8> {
+        let mut enc = sample_encoder();
+        let mut rng = Rng::new(seed);
+        transform(&mut enc, &OpsecConfig { poly: true, ..OpsecConfig::default() }, &mut rng);
+        enc.code
+    }
+
+    fn sample_encoder() -> Encoder {
+        let mut enc = Encoder::new();
+        enc.xor_r64_r64(Reg64::Rax, Reg64::Rax);
+        enc.mov_r64_r64(Reg64::Rcx, Reg64::Rax);
+        enc.test_r64_r64(Reg64::Rdx, Reg64::Rdx);
+        enc.nop();
+        enc.nop();
+        enc.nop();
+        enc.ret();
+        enc
+    }
+}
