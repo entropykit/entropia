@@ -2,6 +2,8 @@
 
 Produced by `entc-win32gen`. Each row is one namespace.
 
+Compiler support note: generated structs may contain 64-bit fields, fixed-size arrays, and nested by-value records. The compiler now lays out embedded structs recursively, so Win32 records that contain another generated struct keep their ABI-sized field layout as long as both struct definitions are imported.
+
 | Namespace | File | Structs | Constants | Skipped |
 |---|---|---:|---:|---:|
 | Windows.Win32.Foundation | `foundation.h` | 42 | 10495 | 0 |

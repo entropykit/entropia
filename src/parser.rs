@@ -303,7 +303,7 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_type(&mut self) -> Result<String, String> {
+    fn parse_type_head(&mut self) -> Result<String, String> {
         let mut ty = match self.peek().clone() {
             Tok::Int_  => { self.advance(); "int".to_string() }
             Tok::Str_  => { self.advance(); "str".to_string() }
@@ -320,6 +320,11 @@ impl Parser {
         while self.matches(&Tok::Star) {
             ty.push('*');
         }
+        Ok(ty)
+    }
+
+    fn parse_type(&mut self) -> Result<String, String> {
+        let mut ty = self.parse_type_head()?;
         if self.matches(&Tok::LBrack) {
             let n = match self.peek().clone() {
                 Tok::Int(n) if n >= 0 => { self.advance(); n }
@@ -335,6 +340,42 @@ impl Parser {
             ty = format!("{ty}[{n}]");
         }
         Ok(ty)
+    }
+
+    fn parse_var_type_and_inline_init(&mut self, span: Span) -> Result<(String, Option<Expr>), String> {
+        let base_ty = self.parse_type_head()?;
+        if !self.matches(&Tok::LBrack) {
+            return Ok((base_ty, None));
+        }
+
+        let first = self.parse_expr()?;
+        if self.matches(&Tok::Comma) {
+            let mut values = vec![first];
+            while !self.check(&Tok::RBrack) {
+                values.push(self.parse_expr()?);
+                if !self.matches(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::RBrack, "`]`")?;
+            let ty = format!("{}[{}]", base_ty, values.len());
+            let init = Expr::ArrayLit { elem_ty: base_ty, values, span };
+            return Ok((ty, Some(init)));
+        }
+
+        self.expect(&Tok::RBrack, "`]`")?;
+        let Expr::Int(n) = first else {
+            return Err(format!(
+                "parse error at {span}: array size must be a non-negative integer literal, \
+                 or use a comma-separated inline array like `u8[0x01, 0x02]`"
+            ));
+        };
+        if n < 0 {
+            return Err(format!(
+                "parse error at {span}: array size must be a non-negative integer literal"
+            ));
+        }
+        Ok((format!("{base_ty}[{n}]"), None))
     }
 
     fn parse_static(&mut self) -> Result<StaticDecl, String> {
@@ -609,14 +650,24 @@ impl Parser {
         let span = Span::new(here.line, here.col);
         self.advance();
         let name = self.eat_ident()?;
-        let ty = if self.matches(&Tok::Colon) { self.parse_type()? } else { "int".into() };
+        let (ty, inline_init) = if self.matches(&Tok::Colon) {
+            self.parse_var_type_and_inline_init(span)?
+        } else {
+            ("int".into(), None)
+        };
         // = is optional. Scalars without an initialiser are zeroed; struct
         // locals are zero-filled in their entirety (the typical Win32
         // pattern is then to set the cb field and call the API).
         let value = if self.matches(&Tok::Assign) {
+            if inline_init.is_some() {
+                return Err(format!(
+                    "parse error at {span}: inline array initialisers use `var {name}: {ty};` \
+                     syntax without a separate `=`"
+                ));
+            }
             Some(self.parse_expr()?)
         } else {
-            None
+            inline_init
         };
         self.expect(&Tok::Semi, "`;`")?;
         Ok(Stmt::Var { name, ty, value, span })

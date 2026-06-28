@@ -50,6 +50,7 @@ pub enum Expr {
     /// base[index] = value - indexed write. Mirrors Index for stores.
     IndexAssign  { base: Box<Expr>, index: Box<Expr>, value: Box<Expr> },
     StructLit    { ty: String, fields: Vec<(String, Expr)>, span: Span },
+    ArrayLit     { elem_ty: String, values: Vec<Expr>, span: Span },
 }
 
 #[derive(Debug, Clone)]

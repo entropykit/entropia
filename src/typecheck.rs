@@ -18,6 +18,7 @@ pub fn check_with_kind(prog: &Program, kind: BuildKind) -> Result<(), Vec<String
             "error[T020]: missing entry point `{entry}` for --type={}",
             match kind {
                 BuildKind::Standard => "standard",
+                BuildKind::Tiny     => "tiny",
                 BuildKind::Bof      => "bof",
                 BuildKind::Coff     => "coff",
             }
@@ -316,6 +317,13 @@ fn check_expr(e: &Expr, stmt_span: Span, scope: &mut Scope, errs: &mut Vec<Strin
                     &format!("field `{ty}.{fname}`"), *span, errs);
             }
         }
+        Expr::ArrayLit { elem_ty, values, span } => {
+            for value in values {
+                check_expr(value, *span, scope, errs);
+                check_assignment_compat(elem_ty, value, scope,
+                    &format!("array element `{elem_ty}`"), *span, errs);
+            }
+        }
     }
 }
 
@@ -496,6 +504,7 @@ fn infer_type(e: &Expr, scope: &Scope) -> String {
         Expr::DerefAssign { value, .. }       => infer_type(value, scope),
         Expr::IndexAssign { value, .. }       => infer_type(value, scope),
         Expr::StructLit { ty, .. }            => ty.clone(),
+        Expr::ArrayLit { elem_ty, values, .. } => format!("{}[{}]", elem_ty, values.len()),
     }
 }
 

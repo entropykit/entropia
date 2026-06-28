@@ -143,6 +143,14 @@ entc compile hello.etpy --type=bof
 bof-runner hello.x64.o --zarg "operator"
 ```
 
+### Tiny shellcode
+
+```bash
+entc compile <file>.etpy --type=tiny --avoid=0x00,0x0a,0x0d
+```
+
+`--type=tiny` emits minimal text-only shellcode for constrained payloads. It disables runtime-heavy features, forces GC off, stack-builds short strings, and pairs with `--avoid` for bad-byte checks.
+
 ### Inline assembly + a real PEB walk
 
 ```rust
@@ -185,7 +193,7 @@ Every technique below is opt-in via `--opsec=<list>`. The build seed
 | `stack_strings` | Materialises string constants on the stack rather than in `.rdata`. Eliminates plaintext strings from the artifact. | both |
 | `direct_syscalls` | Auto-imports a HellsGate-style stub. Every `Ntdll.X(...)` dispatches via `syscall` inside our code region. | both |
 | `indirect_syscalls` | Auto-imports an indirect-syscall stub. Every `Ntdll.X(...)` jumps to a `syscall;ret` gadget inside ntdll itself. | both |
-| `hashed_imports` | Drops every `__imp_LIB$Func` external symbol from BOFs. Win32 imports resolve at runtime via PEB walk plus LoadLibraryA plus GetProcAddress. | BOF |
+| `hashed_imports` | Drops every `__imp_LIB$Func` external symbol from BOFs. Win32 imports resolve at runtime via PEB walk + LoadLibraryA + GetProcAddress. | BOF |
 
 Stack spoofing (Draugr-style synthetic call frames) and operator-selectable
 sleep masks are available as explicit `use opsec_stack_spoof;` and

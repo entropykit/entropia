@@ -212,6 +212,10 @@ impl Ctx {
                 self.mark_type(ty);
                 for (_, e) in fields { self.mark_expr(e); }
             }
+            Expr::ArrayLit { elem_ty, values, .. } => {
+                self.mark_type(elem_ty);
+                for e in values { self.mark_expr(e); }
+            }
             Expr::Int(_) | Expr::Bool(_) | Expr::Str(_) => {}
         }
     }

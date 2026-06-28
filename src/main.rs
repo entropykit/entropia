@@ -28,6 +28,7 @@ fn compile(
     gc_mode: codegen::GcMode,
     kind:    codegen::BuildKind,
     opsec:   polymorphism::OpsecConfig,
+    avoid_bytes: Vec<u8>,
 ) -> Result<codegen::CompiledBlob, String> {
     if !path.ends_with(SRC_EXT) {
         return Err(format!(
@@ -41,9 +42,14 @@ fn compile(
 
     let mut auto_includes: Vec<(&str, String)> = Vec::new();
 
-    let syscall_stub_subpath = if opsec.indirect_syscalls {
+    // Tiny mode skips every stdlib auto-include because those modules
+    // call into Win32, which tiny mode rejects. The user can re-enable
+    // any specific syscall stub by writing it as raw asm.
+    let suppress_opsec_autoinc = matches!(kind, codegen::BuildKind::Tiny);
+
+    let syscall_stub_subpath = if opsec.indirect_syscalls && !suppress_opsec_autoinc {
         Some(("opsec/indirect_syscall.etpy", "indirect_syscalls"))
-    } else if opsec.direct_syscalls {
+    } else if opsec.direct_syscalls && !suppress_opsec_autoinc {
         Some(("opsec/direct_syscall.etpy", "direct_syscalls"))
     } else {
         None
@@ -65,7 +71,7 @@ fn compile(
         }
     }
 
-    if let Some(subpath) = opsec.sleep_mask.stdlib_subpath() {
+    if let Some(subpath) = opsec.sleep_mask.stdlib_subpath().filter(|_| !suppress_opsec_autoinc) {
         let has_user_sleep_hook = prog.functions.iter().any(|f| {
             f.attrs.iter().any(|a|
                 a.kind == "Hook" && a.arg.as_deref() == Some("KERNEL32$Sleep"))
@@ -112,7 +118,9 @@ fn compile(
 
     let cna_script = build_cna_script(&prog, path);
 
-    let mut blob = codegen::CodeGen::with_opsec(gc_mode, kind, opsec).generate_with_debug(&prog)?;
+    let mut cg = codegen::CodeGen::with_opsec(gc_mode, kind, opsec);
+    cg.set_forbidden_bytes(avoid_bytes);
+    let mut blob = cg.generate_with_debug(&prog)?;
     blob.cna_script = cna_script;
     Ok(blob)
 }
@@ -265,6 +273,9 @@ fn resolve_enum_accesses(prog: &mut ast::Program) -> Result<(), String> {
             Expr::Cast { expr, .. } => rewrite_expr(expr, variants, enums)?,
             Expr::StructLit { fields, .. } => {
                 for (_, fv) in fields { rewrite_expr(fv, variants, enums)?; }
+            }
+            Expr::ArrayLit { values, .. } => {
+                for value in values { rewrite_expr(value, variants, enums)?; }
             }
             Expr::Int(_) | Expr::Bool(_) | Expr::Str(_)
                 | Expr::Var(_) | Expr::SizeOf { .. } => {}
@@ -606,8 +617,31 @@ fn parse_build_kind(arg: &str) -> Result<codegen::BuildKind, String> {
         "standard" | "bin" => Ok(codegen::BuildKind::Standard),
         "bof"              => Ok(codegen::BuildKind::Bof),
         "coff"             => Ok(codegen::BuildKind::Coff),
-        other              => Err(format!("--type value must be standard|bof|coff (got `{other}`)")),
+        "tiny"             => Ok(codegen::BuildKind::Tiny),
+        other              => Err(format!("--type value must be standard|bof|coff|tiny (got `{other}`)")),
     }
+}
+
+/// Parse `--avoid=0x00,0x0a,0x0d` into a list of u8 values that the
+/// encoder must keep out of the .text section. Accepts the `0x`
+/// prefix or bare decimal, comma-separated. Whitespace is tolerated.
+fn parse_avoid_list(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for piece in s.split(',') {
+        let p = piece.trim();
+        if p.is_empty() { continue; }
+        let v: u32 = if let Some(h) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u32::from_str_radix(h, 16)
+                .map_err(|e| format!("--avoid: bad hex `{p}`: {e}"))?
+        } else {
+            p.parse::<u32>().map_err(|e| format!("--avoid: bad integer `{p}`: {e}"))?
+        };
+        if v > 0xFF {
+            return Err(format!("--avoid: byte value out of range (got 0x{v:X})"));
+        }
+        out.push(v as u8);
+    }
+    Ok(out)
 }
 
 fn dump_hex(bytes: &[u8]) {
@@ -665,7 +699,7 @@ fn run() -> Result<(), String> {
             .and_then(|s| s.to_str())
             .unwrap_or("entc");
         let ext = SRC_EXT;
-        eprintln!("Entropia compiler - Windows x86-64 PIC / BOF code generator");
+        eprintln!("Entropia v0.2 compiler");
         eprintln!("Copyright (c) EntropyKit\n");
         eprintln!("USAGE");
         eprintln!("  {prog} compile <input{ext}> [options]");
@@ -685,6 +719,15 @@ fn run() -> Result<(), String> {
         eprintln!("  --type=bof           Cobalt Strike BOF `.x64.o` (COFF). Entry is");
         eprintln!("                       `fn go(args, len)`; uses Beacon API.");
         eprintln!("  --type=coff          generic Windows COFF `.obj`, no Beacon-API assumptions.\n");
+        eprintln!("  --type=tiny          exploit shellcode: text-only output, no .rdata/.data/.bss,");
+        eprintln!("                       no GC, no try/catch, no Win32 imports (yet). Forces");
+        eprintln!("                       --gc=off and --opsec=stack_strings on. Pair with --avoid");
+        eprintln!("                       for bad-character constraints.\n");
+        eprintln!("EXPLOIT CONSTRAINTS  (tiny mode only)");
+        eprintln!("  --avoid=<bytes>      comma-separated list of bytes that must not appear in the");
+        eprintln!("                       output. Hex or decimal (e.g. --avoid=0x00,0x0a,0x0d).");
+        eprintln!("                       Build fails with a precise offset + source line if any");
+        eprintln!("                       forbidden byte survives polymorphism rewriting.\n");
         eprintln!("RUNTIME");
         eprintln!("  --gc=auto            emit GC runtime iff `mem.alloc` is used (default).");
         eprintln!("  --gc=on              always emit (for dynamic / inline-asm callers).");
@@ -753,6 +796,7 @@ fn run() -> Result<(), String> {
             let mut kind    = codegen::BuildKind::Standard;
             let mut emit_dbg = false;
             let mut opsec   = polymorphism::OpsecConfig::default();
+            let mut avoid_bytes: Vec<u8> = Vec::new();
             let mut i = 3;
             while i < args.len() {
                 let a = &args[i];
@@ -764,6 +808,8 @@ fn run() -> Result<(), String> {
                     kind = parse_build_kind(v)?; i += 1;
                 } else if a == "--type" && i + 1 < args.len() {
                     kind = parse_build_kind(&args[i+1])?; i += 2;
+                } else if let Some(v) = a.strip_prefix("--avoid=") {
+                    avoid_bytes.extend(parse_avoid_list(v)?); i += 1;
                 } else if let Some(v) = a.strip_prefix("--opsec=") {
                     let new_cfg = polymorphism::OpsecConfig::parse(v)?;
                     opsec.poly              |= new_cfg.poly;
@@ -801,15 +847,37 @@ fn run() -> Result<(), String> {
                 let stem = out.trim_end_matches(".bin");
                 out = match kind {
                     codegen::BuildKind::Standard => out.clone(),
+                    codegen::BuildKind::Tiny     => out.clone(),
                     codegen::BuildKind::Bof      => format!("{stem}.x64.o"),
                     codegen::BuildKind::Coff     => format!("{stem}.obj"),
                 };
             }
-            let blob = compile(inp, gc_mode, kind, opsec.clone())?;
+            // Tiny mode forces a set of defaults that the build pipeline
+            // assumes: GC off (no runtime), stack_strings on (no .rdata),
+            // and no auto-included opsec stubs (those use Win32 imports
+            // which tiny mode doesn't support yet).
+            if matches!(kind, codegen::BuildKind::Tiny) {
+                gc_mode = codegen::GcMode::Off;
+                opsec.stack_strings = true;
+            }
+            if !avoid_bytes.is_empty() && !matches!(kind, codegen::BuildKind::Tiny) {
+                eprintln!(
+                    "warning: --avoid is currently honoured only with --type=tiny. \
+                     The bytes you passed will be ignored in the {} build.",
+                    match kind {
+                        codegen::BuildKind::Standard => "standard",
+                        codegen::BuildKind::Bof      => "BOF",
+                        codegen::BuildKind::Coff     => "COFF",
+                        codegen::BuildKind::Tiny     => unreachable!(),
+                    }
+                );
+            }
+            let blob = compile(inp, gc_mode, kind, opsec.clone(), avoid_bytes.clone())?;
             ensure_parent_dir(&out)?;
             fs::write(&out, &blob.code).map_err(|e| e.to_string())?;
             let kind_str = match kind {
                 codegen::BuildKind::Standard => "shellcode",
+                codegen::BuildKind::Tiny     => "tiny shellcode (text only)",
                 codegen::BuildKind::Bof      => "BOF (COFF .x64.o)",
                 codegen::BuildKind::Coff     => "COFF .obj",
             };
@@ -863,7 +931,7 @@ fn run() -> Result<(), String> {
                 }
             }
             let blob = compile(&args[2], gc_mode, codegen::BuildKind::Standard,
-                               polymorphism::OpsecConfig::default())?;
+                               polymorphism::OpsecConfig::default(), Vec::new())?;
             dump_hex(&blob.code);
             eprintln!("total {} bytes", blob.code.len());
         }

@@ -39,19 +39,25 @@ impl Default for GcMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuildKind { Standard, Bof, Coff }
+pub enum BuildKind { Standard, Bof, Coff, Tiny }
 
 impl Default for BuildKind {
     fn default() -> Self { BuildKind::Standard }
 }
 
 impl BuildKind {
+    pub fn is_tiny(self) -> bool {
+        matches!(self, BuildKind::Tiny)
+    }
+    pub fn is_standard(self) -> bool {
+        matches!(self, BuildKind::Standard)
+    }
     pub fn is_object(self) -> bool {
         matches!(self, BuildKind::Bof | BuildKind::Coff)
     }
     pub fn entry_name(self) -> &'static str {
         match self {
-            BuildKind::Standard => "main",
+            BuildKind::Standard | BuildKind::Tiny => "main",
             BuildKind::Bof | BuildKind::Coff => "go",
         }
     }
@@ -380,6 +386,10 @@ impl CodeGen {
         Self::with_options(gc_mode, BuildKind::Standard)
     }
 
+    pub fn set_forbidden_bytes(&mut self, bytes: Vec<u8>) {
+        self.enc.set_forbidden_bytes(bytes);
+    }
+
     pub fn with_options(gc_mode: GcMode, kind: BuildKind) -> Self {
         Self::with_opsec(gc_mode, kind, polymorphism::OpsecConfig::default())
     }
@@ -524,6 +534,78 @@ impl CodeGen {
         off
     }
 
+    fn layout_struct_def(
+        &mut self,
+        name: &str,
+        defs: &HashMap<String, &StructDef>,
+        visiting: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        if self.struct_layouts.contains_key(name) {
+            return Ok(());
+        }
+        let Some(s) = defs.get(name).copied() else {
+            return Ok(());
+        };
+        if !visiting.insert(name.to_string()) {
+            return Err(format!("struct `{name}` contains itself by value"));
+        }
+
+        for (_, fty) in &s.fields {
+            if let Some(dep) = Self::embedded_struct_name(fty, defs) {
+                self.layout_struct_def(dep, defs, visiting)?;
+            }
+        }
+
+        let mut off = 0usize;
+        let mut max_size = 0usize;
+        let mut max_align = 1usize;
+        let mut fields = HashMap::new();
+        for (fname, fty) in &s.fields {
+            if fields.contains_key(fname) {
+                let kind = if s.is_union { "union" } else { "struct" };
+                return Err(format!("{kind} {}: duplicate field {fname}", s.name));
+            }
+            let size  = self.type_size(fty);
+            let align = self.type_align(fty);
+            let field_off = if s.is_union {
+                0
+            } else {
+                off = (off + align - 1) & !(align - 1);
+                off
+            };
+            fields.insert(fname.clone(), StructField {
+                ty: fty.clone(),
+                offset: field_off as i32,
+                size,
+            });
+            if s.is_union {
+                if size > max_size { max_size = size; }
+            } else {
+                off += size;
+            }
+            if align > max_align { max_align = align; }
+        }
+        let base = if s.is_union { max_size } else { off };
+        let total = if max_align == 0 { base } else { (base + max_align - 1) & !(max_align - 1) };
+        self.struct_layouts.insert(
+            s.name.clone(),
+            StructLayout { size: total, align: max_align, fields },
+        );
+        visiting.remove(name);
+        Ok(())
+    }
+
+    fn embedded_struct_name<'a>(
+        ty: &str,
+        defs: &'a HashMap<String, &StructDef>,
+    ) -> Option<&'a str> {
+        if is_pointer_type(ty) {
+            return None;
+        }
+        let base = parse_array_type(ty).map(|(elem, _)| elem).unwrap_or(ty);
+        defs.get(base).map(|s| s.name.as_str())
+    }
+
     fn count_local_bytes(&self, stmts: &[Stmt]) -> usize {
         let mut n = 0;
         for s in stmts {
@@ -638,6 +720,11 @@ impl CodeGen {
                 let raw = self.struct_layouts.get(ty).map(|l| l.size).unwrap_or(0);
                 n += ((raw + 7) / 8) * 8;
                 for (_, fv) in fields { n += self.count_hidden_lit_bytes(fv); }
+            }
+            Expr::ArrayLit { elem_ty, values, .. } => {
+                let raw = self.type_size(elem_ty) * values.len();
+                n += ((raw + 7) / 8) * 8;
+                for v in values { n += self.count_hidden_lit_bytes(v); }
             }
             Expr::Call { ns, fname, args, .. } => {
                 if ns.is_empty() {
@@ -754,48 +841,12 @@ impl CodeGen {
         };
         self.needs_shared   = program_uses(prog, |e| is_shared_call(e));
 
+        let mut struct_defs: HashMap<String, &StructDef> = HashMap::with_capacity(prog.structs.len());
         for s in &prog.structs {
-            // First-wins semantics for duplicate struct names - mirrors
-            // statics. Lets users import overlapping use_c headers
-            // without bookkeeping.
-            if self.struct_layouts.contains_key(&s.name) {
-                continue;
-            }
-            let mut off = 0usize;
-            let mut max_size = 0usize;
-            let mut max_align = 1usize;
-            let mut fields = HashMap::new();
-            for (fname, fty) in &s.fields {
-                if fields.contains_key(fname) {
-                    let kind = if s.is_union { "union" } else { "struct" };
-                    return Err(format!("{kind} {}: duplicate field {fname}", s.name));
-                }
-                let size  = self.type_size(fty);
-                let align = self.type_align(fty);
-                let field_off = if s.is_union {
-                    0
-                } else {
-                    off = (off + align - 1) & !(align - 1);
-                    off
-                };
-                fields.insert(fname.clone(), StructField {
-                    ty: fty.clone(),
-                    offset: field_off as i32,
-                    size,
-                });
-                if s.is_union {
-                    if size > max_size { max_size = size; }
-                } else {
-                    off += size;
-                }
-                if align > max_align { max_align = align; }
-            }
-            let base = if s.is_union { max_size } else { off };
-            let total = if max_align == 0 { base } else { (base + max_align - 1) & !(max_align - 1) };
-            self.struct_layouts.insert(
-                s.name.clone(),
-                StructLayout { size: total, align: max_align, fields },
-            );
+            struct_defs.entry(s.name.clone()).or_insert(s);
+        }
+        for s in &prog.structs {
+            self.layout_struct_def(&s.name, &struct_defs, &mut HashSet::new())?;
         }
 
         for st in &prog.statics {
@@ -875,6 +926,9 @@ impl CodeGen {
             let enc = std::mem::replace(&mut self.enc, crate::encoder::Encoder::new());
             let artifact = enc.finalize_for_coff()?;
             Self::emit_coff(kind, artifact)?
+        } else if self.kind.is_tiny() {
+            let enc = std::mem::replace(&mut self.enc, crate::encoder::Encoder::new());
+            enc.finalize_for_tiny()?
         } else {
             self.enc.finalize()?
         };
@@ -1113,12 +1167,6 @@ impl CodeGen {
                 let is_struct = self.struct_layouts.contains_key(ty);
                 let is_array  = Self::is_array_type(ty);
                 if is_struct || is_array {
-                    if is_array && value.is_some() {
-                        return Err(format!(
-                            "`var {name}: {ty} = ...` - array locals can't have an \
-                             initialiser. Drop the `=` for an in-frame zero-initialised slot."
-                        ));
-                    }
                     let raw_size = if is_struct {
                         self.struct_layouts[ty].size
                     } else {
@@ -1134,6 +1182,9 @@ impl CodeGen {
                     }
                     if let Some(v) = value {
                         match v {
+                            Expr::ArrayLit { elem_ty, values, .. } if is_array => {
+                                self.emit_array_lit_into_rbp(elem_ty, values, off)?;
+                            }
                             Expr::StructLit { ty: lit_ty, fields, .. } => {
                                 if lit_ty != ty {
                                     return Err(format!(
@@ -1353,7 +1404,28 @@ impl CodeGen {
                 }
             }
             Expr::FieldAssign { base, field, value } => {
-                let (offset, _ty, size) = self.resolve_field(base, field)?;
+                let (offset, ty, size) = self.resolve_field(base, field)?;
+                let is_aggregate_field = self.struct_layouts.contains_key(&ty) || Self::is_array_type(&ty);
+                if is_aggregate_field {
+                    self.gen_expr(value)?;
+                    self.enc.push_r64(Reg64::Rsi);
+                    self.enc.push_r64(Reg64::Rdi);
+                    self.enc.push_r64(Reg64::Rax);
+                    self.enc.sub_r64_imm32(Reg64::Rsp, 8);
+                    self.gen_addr(base)?;
+                    self.enc.mov_r64_r64(Reg64::Rdi, Reg64::Rax);
+                    if offset != 0 {
+                        self.enc.add_r64_imm32(Reg64::Rdi, offset);
+                    }
+                    self.enc.add_r64_imm32(Reg64::Rsp, 8);
+                    self.enc.pop_r64(Reg64::Rsi);
+                    self.enc.mov_r64_imm64(Reg64::Rcx, size as u64);
+                    self.enc.cld();
+                    self.enc.rep_movsb();
+                    self.enc.pop_r64(Reg64::Rdi);
+                    self.enc.pop_r64(Reg64::Rsi);
+                    return Ok(());
+                }
                 // Evaluate value first, stash on stack (pair-aligned).
                 self.gen_expr(value)?;
                 self.enc.push_r64(Reg64::Rax);
@@ -1497,6 +1569,19 @@ impl CodeGen {
                 self.emit_struct_lit_into_rbp(ty, fields, off)?;
                 self.enc.lea_r64_r64disp(Reg64::Rax, Reg64::Rbp, off);
             }
+            Expr::ArrayLit { elem_ty, values, .. } => {
+                let raw_size = self.type_size(elem_ty) * values.len();
+                let tmp_name = format!("__arr_lit_tmp_{}", self.label_counter);
+                self.label_counter += 1;
+                let off = self.alloc_local_sized(&tmp_name, raw_size);
+                self.enc.xor_r64_r64(Reg64::Rax, Reg64::Rax);
+                let qwords = ((raw_size + 7) / 8) as i32;
+                for i in 0..qwords {
+                    self.enc.mov_rbp_disp_r64(off + i * 8, Reg64::Rax);
+                }
+                self.emit_array_lit_into_rbp(elem_ty, values, off)?;
+                self.enc.lea_r64_r64disp(Reg64::Rax, Reg64::Rbp, off);
+            }
         }
         Ok(())
     }
@@ -1518,18 +1603,60 @@ impl CodeGen {
             ))?;
             let foff = base_off + f.offset;
             self.gen_expr(fval)?;
+            let is_aggregate_field = self.struct_layouts.contains_key(&f.ty) || Self::is_array_type(&f.ty);
+            if is_aggregate_field {
+                self.emit_copy_rax_to_rbp(foff, f.size);
+                continue;
+            }
             match f.size {
                 1 => self.enc.mov_byte_r64disp_r8(Reg64::Rbp, foff, Reg64::Rax),
                 2 => self.enc.mov_word_r64disp_r16(Reg64::Rbp, foff, Reg64::Rax),
                 4 => self.enc.mov_dword_r64disp_r32(Reg64::Rbp, foff, Reg64::Rax),
                 8 => self.enc.mov_rbp_disp_r64(foff, Reg64::Rax),
-                n => return Err(format!(
-                    "struct literal: field `{ty}.{fname}` has size {n}; \
-                     only 1/2/4/8 byte fields supported"
-                )),
+                n => {
+                    self.emit_copy_rax_to_rbp(foff, n);
+                }
             }
         }
         Ok(())
+    }
+
+    fn emit_array_lit_into_rbp(
+        &mut self,
+        elem_ty: &str,
+        values: &[Expr],
+        base_off: i32,
+    ) -> Result<(), String> {
+        let elem_size = self.type_size(elem_ty);
+        let is_aggregate_elem = self.struct_layouts.contains_key(elem_ty) || Self::is_array_type(elem_ty);
+        for (i, value) in values.iter().enumerate() {
+            let off = base_off + (i * elem_size) as i32;
+            self.gen_expr(value)?;
+            if is_aggregate_elem {
+                self.emit_copy_rax_to_rbp(off, elem_size);
+                continue;
+            }
+            match elem_size {
+                1 => self.enc.mov_byte_r64disp_r8(Reg64::Rbp, off, Reg64::Rax),
+                2 => self.enc.mov_word_r64disp_r16(Reg64::Rbp, off, Reg64::Rax),
+                4 => self.enc.mov_dword_r64disp_r32(Reg64::Rbp, off, Reg64::Rax),
+                8 => self.enc.mov_rbp_disp_r64(off, Reg64::Rax),
+                n => self.emit_copy_rax_to_rbp(off, n),
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_copy_rax_to_rbp(&mut self, dst_off: i32, size: usize) {
+        self.enc.push_r64(Reg64::Rsi);
+        self.enc.push_r64(Reg64::Rdi);
+        self.enc.mov_r64_r64(Reg64::Rsi, Reg64::Rax);
+        self.enc.lea_r64_r64disp(Reg64::Rdi, Reg64::Rbp, dst_off);
+        self.enc.mov_r64_imm64(Reg64::Rcx, size as u64);
+        self.enc.cld();
+        self.enc.rep_movsb();
+        self.enc.pop_r64(Reg64::Rdi);
+        self.enc.pop_r64(Reg64::Rsi);
     }
 
     fn gen_index_load(&mut self, base: &Expr, index: &Expr) -> Result<(), String> {
@@ -2507,6 +2634,14 @@ impl CodeGen {
                              `Kernel32.SomeFunction(...)`)."
                         ));
                     }
+                    BuildKind::Tiny => {
+                        return Err(format!(
+                            "`{fname}` is declared `extern`. Tiny mode does not \
+                             yet support extern declarations or Win32 imports. \
+                             Inline the work in `asm {{ ... }}` or use a direct \
+                             syscall, or compile with --type=standard."
+                        ));
+                    }
                     BuildKind::Bof | BuildKind::Coff => {
                         if let Some(hook_fn) = self.lookup_hook(fname) {
                             self.enc.call_label(&hook_fn);
@@ -2548,6 +2683,14 @@ impl CodeGen {
                 let sym = format!("__imp_{target_sym}");
                 self.enc.call_extern(&sym);
             }
+        } else if self.kind.is_tiny() {
+            return Err(format!(
+                "tiny: Win32 call `{ns}.{fname}(...)` requires an import slot \
+                 in .bss, which tiny mode forbids. Inline-resolved Win32 calls \
+                 are deferred to a later release. For now write the call as \
+                 raw asm (a direct syscall via `asm {{ ... syscall; ret; }}` \
+                 is the common path), or compile with --type=standard."
+            ));
         } else {
             let dll = normalize_dll_name(ns);
             let slot = resolver::slot_label(&dll, fname);
@@ -2743,6 +2886,7 @@ impl CodeGen {
             }
             Expr::SizeOf { .. } => "u64".into(),
             Expr::StructLit { ty, .. } => ty.clone(),
+            Expr::ArrayLit { elem_ty, values, .. } => format!("{}[{}]", elem_ty, values.len()),
             _ => "int".into(),
         }
     }
@@ -3309,6 +3453,9 @@ fn expr_any_subexpr<F: Fn(&Expr) -> bool>(e: &Expr, pred: &F) -> bool {
         Expr::StructLit { fields, .. } => {
             fields.iter().any(|(_, e)| expr_any_subexpr(e, pred))
         }
+        Expr::ArrayLit { values, .. } => {
+            values.iter().any(|e| expr_any_subexpr(e, pred))
+        }
         Expr::Int(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Var(_) => false,
     }
 }
@@ -3358,6 +3505,7 @@ fn expr_first_span(e: &Expr) -> Option<Span> {
         Expr::Index { base, index } => {
             expr_first_span(base).or_else(|| expr_first_span(index))
         }
+        Expr::ArrayLit { values, .. } => values.iter().find_map(expr_first_span),
         Expr::Int(_) | Expr::Str(_) | Expr::Bool(_)
         | Expr::Var(_) | Expr::SizeOf { .. } => None,
     }

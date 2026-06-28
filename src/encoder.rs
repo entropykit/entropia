@@ -131,6 +131,11 @@ pub struct Encoder {
     relocs:      Vec<Reloc>,
     pub dbg_marks: Vec<DbgMark>,
     pub dbg_vars:  Vec<DbgVar>,
+    /// Bytes that must not appear in the final .text section, set by
+    /// --avoid on the command line. Tiny mode runs a post-emit scan
+    /// against this set and fails the build if any forbidden byte
+    /// survives. Empty in every other mode.
+    pub forbidden_bytes: Vec<u8>,
 }
 
 impl Encoder {
@@ -147,7 +152,38 @@ impl Encoder {
             relocs: Vec::new(),
             dbg_marks: Vec::new(),
             dbg_vars:  Vec::new(),
+            forbidden_bytes: Vec::new(),
         }
+    }
+
+    pub fn set_forbidden_bytes(&mut self, bytes: Vec<u8>) {
+        self.forbidden_bytes = bytes;
+    }
+
+    /// Walk the finalised code buffer and report any byte that matches
+    /// the forbidden set. Returns the offset of the first violation plus
+    /// the offending byte, or Ok(()) when the buffer is clean.
+    fn scan_forbidden(&self) -> Result<(), String> {
+        if self.forbidden_bytes.is_empty() { return Ok(()); }
+        for (offset, b) in self.code.iter().enumerate() {
+            if self.forbidden_bytes.contains(b) {
+                // Try to attribute the byte to a source line via the
+                // nearest preceding dbg mark.
+                let nearest_dbg = self.dbg_marks.iter()
+                    .filter(|m| m.code_off <= offset)
+                    .max_by_key(|m| m.code_off);
+                let source_hint = match nearest_dbg {
+                    Some(m) => format!(" (near source line {}:{})", m.line, m.col),
+                    None    => String::new(),
+                };
+                return Err(format!(
+                    "tiny: --avoid violation: byte 0x{b:02X} at code offset 0x{offset:04X}{source_hint}. \
+                     Re-run with --opsec=poly to let the polymorphism pass try \
+                     equivalent encodings, or hand-edit the offending instruction."
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn dbg_mark(&mut self, line: u32, col: u32, kind: &'static str) {
@@ -278,8 +314,41 @@ impl Encoder {
     }
 
 
-    /// mov reg64, imm64    (REX.W + B8+rd io)
+    /// mov reg64, imm    - picks the smallest encoding that fits.
+    /// Useful for tiny / shellcode targets because the naive 10-byte
+    /// `mov r64, imm64` form has 6+ null bytes for any small constant.
+    ///
+    /// Encodings used:
+    ///   imm == 0          : xor reg32, reg32   (2-3 bytes, zero nulls)
+    ///   1 <= imm <= 0x7F  : push imm8; pop reg (3-4 bytes, zero nulls)
+    ///   imm fits in u32   : mov reg32, imm32   (5-6 bytes; zero-extended)
+    ///   otherwise         : mov reg64, imm64   (10 bytes - the original)
     pub fn mov_r64_imm64(&mut self, dst: Reg64, imm: u64) {
+        if imm == 0 {
+            self.xor_r64_r64(dst, dst);
+            return;
+        }
+        if imm <= 0x7F {
+            // push imm8 (sign-extended to 64), then pop into reg.
+            self.emit(0x6A);
+            self.emit(imm as u8);
+            if dst.ext() {
+                self.emit(0x41); // REX.B for r8-r15
+            }
+            self.emit(0x58 + dst.lo3());
+            return;
+        }
+        if imm <= u32::MAX as u64 {
+            // mov reg32, imm32 - upper 32 bits implicitly zeroed.
+            // No REX.W; only REX.B if destination is r8-r15.
+            if dst.ext() {
+                self.rex(false, false, false, dst.ext());
+            }
+            self.emit(0xB8 + dst.lo3());
+            self.emit32(imm as u32);
+            return;
+        }
+        // Full 10-byte form: REX.W + B8+rd io.
         self.rex(true, false, false, dst.ext());
         self.emit(0xB8 + dst.lo3());
         self.emit64(imm);
@@ -312,16 +381,30 @@ impl Encoder {
     pub fn mov_r64_rbp_disp(&mut self, dst: Reg64, disp: i32) {
         self.rex(true, dst.ext(), false, false);
         self.emit(0x8B);
-        self.modrm(0b10, dst.lo3(), Reg64::Rbp.lo3());
-        self.emit32(disp as u32);
+        // disp8 form when it fits saves 3 bytes per access AND avoids the
+        // three null bytes that the disp32 form bakes in for small
+        // displacements. Matters a lot for tiny-mode shellcode where
+        // every byte goes through --avoid scrutiny.
+        if let Ok(d8) = i8::try_from(disp) {
+            self.modrm(0b01, dst.lo3(), Reg64::Rbp.lo3());
+            self.emit(d8 as u8);
+        } else {
+            self.modrm(0b10, dst.lo3(), Reg64::Rbp.lo3());
+            self.emit32(disp as u32);
+        }
     }
 
-    /// mov [rbp + disp32], reg64    (REX.W + 89 /r)
+    /// mov [rbp + disp], reg64    (REX.W + 89 /r) - disp8 when it fits.
     pub fn mov_rbp_disp_r64(&mut self, disp: i32, src: Reg64) {
         self.rex(true, src.ext(), false, false);
         self.emit(0x89);
-        self.modrm(0b10, src.lo3(), Reg64::Rbp.lo3());
-        self.emit32(disp as u32);
+        if let Ok(d8) = i8::try_from(disp) {
+            self.modrm(0b01, src.lo3(), Reg64::Rbp.lo3());
+            self.emit(d8 as u8);
+        } else {
+            self.modrm(0b10, src.lo3(), Reg64::Rbp.lo3());
+            self.emit32(disp as u32);
+        }
     }
 
     /// lea reg64, [rip + rel32]    (REX.W + 8D /r, mod=00 rm=101)
@@ -403,10 +486,16 @@ impl Encoder {
     }
 
     pub fn xor_r64_r64(&mut self, dst: Reg64, src: Reg64) {
-        if dst as u8 == src as u8 && !dst.ext() {
-            // 2-byte xor er32, er32 - REX omitted entirely.
+        if dst as u8 == src as u8 {
+            // Self-xor: use the 32-bit form. The upper 32 bits of the
+            // destination get implicitly zeroed, so the effect is the
+            // same as a 64-bit xor but the encoding has no REX.W (and
+            // for low regs, no REX at all). Saves 1-2 bytes per zero.
+            if dst.ext() {
+                self.rex(false, dst.ext(), false, dst.ext());
+            }
             self.emit(0x31);
-            self.modrm(0b11, src.lo3(), dst.lo3());
+            self.modrm(0b11, dst.lo3(), dst.lo3());
             return;
         }
         self.rex(true, src.ext(), false, dst.ext());
@@ -557,8 +646,19 @@ impl Encoder {
         self.modrm(0b11, 2, r.lo3());
     }
 
-    /// jmp rel32    (E9 cd)
+    /// jmp rel    - backward jumps use the 2-byte rel8 form (EB cb)
+    /// when in range. Forward jumps and out-of-range backward jumps
+    /// use rel32 (E9 cd).
     pub fn jmp_label(&mut self, label: &str) {
+        if let Some(&target) = self.code_labels.get(label) {
+            let src_after_short = self.code.len() as i64 + 2;
+            let delta = target as i64 - src_after_short;
+            if let Ok(rel8) = i8::try_from(delta) {
+                self.emit(0xEB);
+                self.emit(rel8 as u8);
+                return;
+            }
+        }
         self.emit(0xE9);
         self.rel32_to(RelocTarget::Code(label.to_string()));
     }
@@ -570,8 +670,19 @@ impl Encoder {
         self.modrm(0b11, 4, r.lo3());
     }
 
-    /// jcc rel32    (0F 8x cd)
+    /// jcc rel    - backward conditional jumps prefer the 2-byte
+    /// rel8 short form (7X cb) when in range. Forward jumps emit
+    /// rel32 (0F 8X cd).
     pub fn jcc_label(&mut self, cond: Cond, label: &str) {
+        if let Some(&target) = self.code_labels.get(label) {
+            let src_after_short = self.code.len() as i64 + 2;
+            let delta = target as i64 - src_after_short;
+            if let Ok(rel8) = i8::try_from(delta) {
+                self.emit(0x70 + cond.nibble());
+                self.emit(rel8 as u8);
+                return;
+            }
+        }
         self.emit(0x0F);
         self.emit(0x80 + cond.nibble());
         self.rel32_to(RelocTarget::Code(label.to_string()));
@@ -581,47 +692,30 @@ impl Encoder {
     pub fn emit_raw(&mut self, b: u8) { self.emit(b); }
 
 
-    /// mov dst, [base + disp32]    (REX.W + 8B /r)
+    /// mov dst, [base + disp]    (REX.W + 8B /r)
+    /// Picks the smallest legal disp encoding: mod=00 when disp==0
+    /// (saves the disp byte entirely), mod=01 disp8 when disp fits in
+    /// i8, otherwise mod=10 disp32. rbp/r13 can't use mod=00 (that
+    /// slot decodes as [rip+disp32]) so we always emit at least disp8
+    /// for those.
     pub fn mov_r64_r64disp(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(true, dst.ext(), false, base.ext());
         self.emit(0x8B);
-        let rm = base.lo3();
-        if rm == 0b100 {
-            // rsp/r12 require a SIB byte even with no index.
-            self.modrm(0b10, dst.lo3(), 0b100);
-            self.emit(0x24); // SIB: scale=00 index=100(none) base=100
-        } else {
-            self.modrm(0b10, dst.lo3(), rm);
-        }
-        self.emit32(disp as u32);
+        emit_modrm_disp(self, dst.lo3(), base, disp);
     }
 
-    /// mov [base + disp32], src    (REX.W + 89 /r)
+    /// mov [base + disp], src    (REX.W + 89 /r) - disp-aware companion.
     pub fn mov_r64disp_r64(&mut self, base: Reg64, disp: i32, src: Reg64) {
         self.rex(true, src.ext(), false, base.ext());
         self.emit(0x89);
-        let rm = base.lo3();
-        if rm == 0b100 {
-            self.modrm(0b10, src.lo3(), 0b100);
-            self.emit(0x24);
-        } else {
-            self.modrm(0b10, src.lo3(), rm);
-        }
-        self.emit32(disp as u32);
+        emit_modrm_disp(self, src.lo3(), base, disp);
     }
 
-    /// lea dst, [base + disp32]    (REX.W + 8D /r)
+    /// lea dst, [base + disp]    (REX.W + 8D /r) - disp-aware companion.
     pub fn lea_r64_r64disp(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(true, dst.ext(), false, base.ext());
         self.emit(0x8D);
-        let rm = base.lo3();
-        if rm == 0b100 {
-            self.modrm(0b10, dst.lo3(), 0b100);
-            self.emit(0x24);
-        } else {
-            self.modrm(0b10, dst.lo3(), rm);
-        }
-        self.emit32(disp as u32);
+        emit_modrm_disp(self, dst.lo3(), base, disp);
     }
 
     /// lea dst, [base + idx*1]    (REX.W + 8D /r, SIB scale=00) - RVA  to  absolute
@@ -1056,46 +1150,25 @@ impl Encoder {
         self.modrm(0b11, 1, dst.lo3());
     }
 
-    /// movsx r64, byte ptr [base + disp32]    (REX.W + 0F BE /r)
+    /// movsx r64, byte ptr [base + disp]    (REX.W + 0F BE /r)
     pub fn movsx_r64_byte_r64disp(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(true, dst.ext(), false, base.ext());
         self.emit(0x0F); self.emit(0xBE);
-        let rm = base.lo3();
-        if rm == 0b100 {
-            self.modrm(0b10, dst.lo3(), 0b100);
-            self.emit(0x24);
-        } else {
-            self.modrm(0b10, dst.lo3(), rm);
-        }
-        self.emit32(disp as u32);
+        emit_modrm_disp(self, dst.lo3(), base, disp);
     }
 
-    /// movsx r64, word ptr [base + disp32]    (REX.W + 0F BF /r)
+    /// movsx r64, word ptr [base + disp]    (REX.W + 0F BF /r)
     pub fn movsx_r64_word_r64disp(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(true, dst.ext(), false, base.ext());
         self.emit(0x0F); self.emit(0xBF);
-        let rm = base.lo3();
-        if rm == 0b100 {
-            self.modrm(0b10, dst.lo3(), 0b100);
-            self.emit(0x24);
-        } else {
-            self.modrm(0b10, dst.lo3(), rm);
-        }
-        self.emit32(disp as u32);
+        emit_modrm_disp(self, dst.lo3(), base, disp);
     }
 
-    /// movsxd r64, dword ptr [base + disp32]    (REX.W + 63 /r)
+    /// movsxd r64, dword ptr [base + disp]    (REX.W + 63 /r)
     pub fn movsxd_r64_r64disp(&mut self, dst: Reg64, base: Reg64, disp: i32) {
         self.rex(true, dst.ext(), false, base.ext());
         self.emit(0x63);
-        let rm = base.lo3();
-        if rm == 0b100 {
-            self.modrm(0b10, dst.lo3(), 0b100);
-            self.emit(0x24);
-        } else {
-            self.modrm(0b10, dst.lo3(), rm);
-        }
-        self.emit32(disp as u32);
+        emit_modrm_disp(self, dst.lo3(), base, disp);
     }
 
     /// movsxd r64, r32    (REX.W + 63 /r, mod=11)
@@ -1119,8 +1192,20 @@ impl Encoder {
         self.emit(0xC8 + dst.lo3());
     }
 
+    /// Branch relaxation is intentionally disabled for now. The old
+    /// shrink pass rewrote selected rel32 branches to rel8, then later
+    /// splices could move labels that earlier short branches already
+    /// encoded. That left stale rel8 displacements and could jump into
+    /// the middle of another instruction in resolver-heavy programs.
+    ///
+    /// Keeping all forward branches in their rel32 form is larger, but
+    /// stable. The normal relocation pass below still patches these
+    /// branches after layout is final.
+    fn relax_jumps(&mut self) {
+    }
 
     pub fn finalize(mut self) -> Result<Vec<u8>, String> {
+        self.relax_jumps();
         while self.code.len() & 7 != 0 {
             self.code.push(0x90);
         }
@@ -1169,7 +1254,74 @@ impl Encoder {
         Ok(self.code)
     }
 
+    /// Finalise as raw exploit shellcode. Output is .text only, no
+    /// .rdata / .data / .bss tail. Any relocation that targets data
+    /// or external symbols is a hard error - by the time we get here
+    /// the user is supposed to have used only stack-local data and
+    /// inline asm. Runs the forbidden-byte scan as the last step so
+    /// --avoid bytes get a precise diagnostic.
+    pub fn finalize_for_tiny(mut self) -> Result<Vec<u8>, String> {
+        self.relax_jumps();
+        // Tiny mode forbids the data sections existing at all.
+        if !self.rdata.is_empty() {
+            return Err(format!(
+                "tiny: program emitted {} bytes of .rdata. Tiny mode is text-only \
+                 and forbids data sections. Enable --opsec=stack_strings (on by \
+                 default in tiny mode) and remove any static initialisers.",
+                self.rdata.len()
+            ));
+        }
+        if !self.data.is_empty() {
+            return Err(format!(
+                "tiny: program emitted {} bytes of .data. Tiny mode is text-only \
+                 and forbids data sections.",
+                self.data.len()
+            ));
+        }
+        if self.bss_size != 0 {
+            return Err(format!(
+                "tiny: program emitted {} bytes of .bss. Tiny mode is text-only \
+                 and forbids static slots. Inline-resolved Win32 imports are \
+                 not yet implemented in tiny mode; use raw asm syscalls instead.",
+                self.bss_size
+            ));
+        }
+
+        // Patch relocations: Code-target only. Anything else is a hard error.
+        for r in &self.relocs {
+            let target_off = match &r.target {
+                RelocTarget::Code(n) => *self.code_labels.get(n)
+                    .ok_or_else(|| format!("unresolved code label: {n}"))?,
+                RelocTarget::Data(n) => {
+                    return Err(format!(
+                        "tiny: data reference `{n}` in text-only build. \
+                         Tiny mode forbids data sections."
+                    ));
+                }
+                RelocTarget::External(n) => {
+                    return Err(format!(
+                        "tiny: external symbol `{n}` in text-only build. \
+                         Tiny mode does not yet support Win32 imports; \
+                         use raw asm and direct syscalls instead."
+                    ));
+                }
+            };
+            let next_ip = (r.patch_at + 4) as i64;
+            let rel = target_off as i64 - next_ip;
+            if rel < i32::MIN as i64 || rel > i32::MAX as i64 {
+                return Err("rel32 out of range".into());
+            }
+            let bytes = (rel as i32 as u32).to_le_bytes();
+            self.code[r.patch_at..r.patch_at + 4].copy_from_slice(&bytes);
+        }
+
+        // Last gate: --avoid byte scan.
+        self.scan_forbidden()?;
+        Ok(self.code)
+    }
+
     pub fn finalize_for_coff(mut self) -> Result<CoffArtifact, String> {
+        self.relax_jumps();
         let code_len = self.code.len();
         let mut externals:   Vec<ExternalReloc> = Vec::new();
         let mut data_relocs: Vec<DataReloc> = Vec::new();
@@ -1229,6 +1381,57 @@ impl Encoder {
             data_relocs,
             code_labels: self.code_labels,
         })
+    }
+}
+
+/// Pick the smallest ModR/M encoding for `[base + disp]` and emit
+/// it (plus any SIB byte and the displacement). Used by every
+/// `mov`/`lea` with a base register + disp.
+///
+/// Cases:
+///   rm == rsp/r12 (low3 = 100): always need a SIB byte. mod=00
+///   isn't usable for disp != 0; mod=01 saves 3 bytes when disp
+///   fits in i8.
+///   rm == rbp/r13 (low3 = 101): no disp-less form (that slot
+///   decodes as [rip + disp32]); use disp8=0 when disp == 0.
+///   Otherwise: prefer mod=00 (no disp byte) when disp == 0, then
+///   mod=01 disp8, then mod=10 disp32.
+fn emit_modrm_disp(enc: &mut Encoder, reg: u8, base: Reg64, disp: i32) {
+    let rm = base.lo3();
+    let is_rsp_like = rm == 0b100;   // rsp / r12
+    let is_rbp_like = rm == 0b101;   // rbp / r13
+
+    if is_rsp_like {
+        // SIB byte required. Pick disp form by size.
+        if disp == 0 {
+            enc.modrm(0b00, reg, 0b100);
+            enc.emit(0x24); // SIB: scale=00 index=100(none) base=100
+        } else if let Ok(d8) = i8::try_from(disp) {
+            enc.modrm(0b01, reg, 0b100);
+            enc.emit(0x24);
+            enc.emit(d8 as u8);
+        } else {
+            enc.modrm(0b10, reg, 0b100);
+            enc.emit(0x24);
+            enc.emit32(disp as u32);
+        }
+    } else if is_rbp_like {
+        // Must emit at least a disp8, even for disp == 0.
+        if let Ok(d8) = i8::try_from(disp) {
+            enc.modrm(0b01, reg, rm);
+            enc.emit(d8 as u8);
+        } else {
+            enc.modrm(0b10, reg, rm);
+            enc.emit32(disp as u32);
+        }
+    } else if disp == 0 {
+        enc.modrm(0b00, reg, rm);
+    } else if let Ok(d8) = i8::try_from(disp) {
+        enc.modrm(0b01, reg, rm);
+        enc.emit(d8 as u8);
+    } else {
+        enc.modrm(0b10, reg, rm);
+        enc.emit32(disp as u32);
     }
 }
 
